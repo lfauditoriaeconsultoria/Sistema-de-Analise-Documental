@@ -250,6 +250,14 @@ function DocumentosTab({ elaboration, onReload }: { elaboration: PerfilOperadorE
 
   async function handleUpload(tipo: PerfilOperadorDocTipo, files: FileList | File[]) {
     setError('')
+    // Materializa a lista imediatamente: se vier um FileList, ele pode ser esvaziado
+    // pelo navegador antes do primeiro await. Nunca iterar a lista original adiante.
+    const selecionados = Array.from(files)
+    if (!selecionados.length) {
+      setError('Nenhum arquivo foi recebido. Tente selecionar novamente.')
+      return
+    }
+
     setUploading(tipo)
     try {
       const supabase = createClient()
@@ -258,7 +266,7 @@ function DocumentosTab({ elaboration, onReload }: { elaboration: PerfilOperadorE
 
       // Valida tudo ANTES de enviar qualquer arquivo — erro claro na hora, em vez de
       // uma falha genérica vinda do servidor no meio do lote.
-      for (const file of Array.from(files)) {
+      for (const file of selecionados) {
         if (!mimePorExtensao(file.name)) {
           throw new Error(
             `"${file.name}" não é um formato aceito. Envie PDF, DOCX, DOC, XLSX, XLS, PNG, JPG, TXT, MD ou CSV.`
@@ -271,7 +279,7 @@ function DocumentosTab({ elaboration, onReload }: { elaboration: PerfilOperadorE
         }
       }
 
-      for (const file of Array.from(files)) {
+      for (const file of selecionados) {
         const safeName    = file.name.replace(/[^a-zA-Z0-9.\-_]/g, '_')
         const storagePath = `${session.user.id}/${elaboration.id}/${crypto.randomUUID()}-${safeName}`
 
@@ -377,7 +385,14 @@ function DocumentosTab({ elaboration, onReload }: { elaboration: PerfilOperadorE
               onClick={() => inputRefs[tipo].current?.click()}
               onDragOver={e => { e.preventDefault(); setDragging(tipo) }}
               onDragLeave={() => setDragging(null)}
-              onDrop={e => { e.preventDefault(); setDragging(null); if (e.dataTransfer.files.length) handleUpload(tipo, e.dataTransfer.files) }}
+              onDrop={e => {
+                e.preventDefault()
+                setDragging(null)
+                // Array.from copia agora: o DataTransfer do evento deixa de ser
+                // válido assim que o handler retorna, e handleUpload é assíncrona.
+                const arquivos = Array.from(e.dataTransfer.files)
+                if (arquivos.length) handleUpload(tipo, arquivos)
+              }}
               className={cn(
                 'cursor-pointer rounded-lg border-2 border-dashed p-5 text-center transition-colors',
                 dragging === tipo ? 'border-blue-400 bg-blue-50 dark:bg-blue-900/20' : 'border-gray-300 dark:border-gray-600 hover:border-blue-400 hover:bg-gray-50 dark:hover:bg-gray-800/50',
@@ -390,7 +405,16 @@ function DocumentosTab({ elaboration, onReload }: { elaboration: PerfilOperadorE
                 multiple
                 accept={ACCEPT_UPLOAD}
                 className="hidden"
-                onChange={e => { if (e.target.files?.length) handleUpload(tipo, e.target.files); e.target.value = '' }}
+                onChange={e => {
+                  // A ORDEM AQUI IMPORTA. Copiar os arquivos para um array ANTES de
+                  // limpar o campo: e.target.files é uma referência viva para a seleção
+                  // do input, e `value = ''` a esvazia. Como handleUpload é assíncrona,
+                  // passar e.target.files direto faria a lista chegar vazia do outro lado
+                  // do await — nenhum arquivo enviado e nenhum erro exibido.
+                  const arquivos = Array.from(e.target.files ?? [])
+                  e.target.value = ''   // permite reenviar o mesmo arquivo depois
+                  if (arquivos.length) handleUpload(tipo, arquivos)
+                }}
               />
               {uploading === tipo ? (
                 <>
