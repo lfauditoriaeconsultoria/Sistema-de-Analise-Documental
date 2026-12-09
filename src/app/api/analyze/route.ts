@@ -61,7 +61,10 @@ export async function POST(req: NextRequest) {
     const selectedOeaCriteriaIdsRaw = formData.get('selectedOeaCriteriaIds') as string | null
     const selectedOeaCriteriaIds: string[] = selectedOeaCriteriaIdsRaw ? JSON.parse(selectedOeaCriteriaIdsRaw) : []
     const useExternalKnowledgeRaw = formData.get('useExternalKnowledge') as string | null
-    const restrictToContext = useExternalKnowledgeRaw === 'false'
+    // Só um "true" explícito libera o conhecimento externo: se o campo faltar ou
+    // vier inesperado, a análise roda restrita à Base de Conhecimento. Falhar para
+    // o lado seguro é o que garante o modo restrito mesmo se o cliente mudar.
+    const restrictToContext = useExternalKnowledgeRaw !== 'true'
     const workType = (formData.get('workType') as string | null ?? 'report') as 'report' | 'adequacy'
 
     const primaryCriteriaId = selectedOeaCriteriaIds.length === 1
@@ -143,6 +146,16 @@ export async function POST(req: NextRequest) {
       } as ReferenceDocument)),
     ]
 
+    // Garantia do modo restrito: sem nenhuma fonte de conhecimento selecionada não
+    // existe base para a análise, e o único caminho seria a IA recorrer ao próprio
+    // treinamento — exatamente o que o colaborador desabilitou. A UI já avisa; o
+    // servidor não depende dela.
+    if (restrictToContext && referenceDocs.length + sessionLinksInput.length + customPrompts.length === 0) {
+      return Response.json({
+        error: 'Conhecimento externo desabilitado e nenhuma fonte da Base de Conhecimento selecionada. Selecione ao menos um documento, link ou instrução da Base de Conhecimento, ou habilite o conhecimento externo.',
+      }, { status: 400 })
+    }
+
     const { data: analysis, error: insertError } = await supabase
       .from('analyses')
       .insert({
@@ -211,6 +224,14 @@ export async function POST(req: NextRequest) {
           })
         )
       ).filter((l): l is AnalysisReferenceLink => l !== null)
+    }
+
+    // Segunda verificação: os links selecionados podem ter falhado na extração de
+    // conteúdo, deixando a análise restrita sem nenhum material de referência.
+    if (restrictToContext && referenceDocs.length === 0 && referenceLinks.length === 0 && customPrompts.length === 0) {
+      const msg = 'Conhecimento externo desabilitado e nenhuma fonte da Base de Conhecimento pôde ser utilizada — não foi possível extrair o conteúdo dos links selecionados. Selecione um documento da Base de Conhecimento ou habilite o conhecimento externo.'
+      await supabase.from('analyses').update({ status: 'failed', error_message: msg }).eq('id', analysis.id)
+      return Response.json({ error: msg }, { status: 400 })
     }
 
     const result = await analyzeDocument(

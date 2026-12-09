@@ -1131,10 +1131,12 @@ export function NewAnalysisWizard({ themes, subtopics }: Props) {
               </div>
               <div className="flex-1 min-w-0">
                 <p className="text-sm font-semibold text-[#1a2a5e] dark:text-[#e2e8f0]">
-                  Conhecimento externo habilitado
+                  {useExternalKnowledge ? 'Conhecimento externo habilitado' : 'Somente a Base de Conhecimento'}
                 </p>
                 <p className="text-xs text-[#64748B] dark:text-[#94a3b8] mt-0.5 leading-relaxed">
-                  A IA poderá consultar o conhecimento externo armazenado no Claude AI.
+                  {useExternalKnowledge
+                    ? 'A IA poderá complementar a análise com o conhecimento geral do modelo — inclusive legislação e normas que não estão cadastradas na Base de Conhecimento.'
+                    : 'A análise usará exclusivamente os documentos, links e instruções selecionados. A IA não citará lei, norma ou sigla que não esteja escrita neles.'}
                 </p>
               </div>
               <div className={cn(

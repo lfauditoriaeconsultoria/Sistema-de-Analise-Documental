@@ -62,31 +62,134 @@ function fixJsonString(raw: string): string {
   return result
 }
 
+// ── Base de conhecimento enviada à IA ─────────────────────────────────────────
+
+/**
+ * Orçamento de caracteres da base de conhecimento enviada em cada análise.
+ *
+ * O teto era de 4.000 caracteres POR MATERIAL, herdado de quando o modelo tinha
+ * contexto pequeno. Na prática descartava 58% da base cadastrada — o "Manual -
+ * Segurança Física" chegava à IA com 18% do conteúdo. Em modo restrito isso é
+ * grave: a IA recebia um pedaço do manual e completava o resto com conhecimento
+ * de treinamento, exatamente o que o modo restrito proíbe.
+ */
+const MAX_CHARS_BASE_TOTAL = 300_000
+
+/**
+ * Cota de caracteres de cada material, na mesma ordem em que foram passados.
+ *
+ * Tudo que couber no orçamento vai inteiro — a base cadastrada hoje soma 269 mil
+ * caracteres e portanto cabe por completo. Se a seleção exceder o orçamento, a
+ * sobra de quem é pequeno é redistribuída entre os maiores: divisão igual pura
+ * limitaria um manual de 22 mil caracteres à média, mesmo com os outros materiais
+ * não usando a cota deles. Quem acabar cortado é marcado como cortado no prompt,
+ * para a IA não presumir o restante.
+ */
+function cotasPorMaterial(tamanhos: number[]): number[] {
+  const cotas = tamanhos.map(() => 0)
+  let restante = MAX_CHARS_BASE_TOTAL
+  let abertos = tamanhos.map((_, i) => i)
+
+  while (abertos.length > 0) {
+    const fatia = Math.floor(restante / abertos.length)
+    const cabem = abertos.filter(i => tamanhos[i] <= fatia)
+    if (cabem.length === 0) {
+      for (const i of abertos) cotas[i] = fatia
+      break
+    }
+    for (const i of cabem) {
+      cotas[i] = tamanhos[i]
+      restante -= tamanhos[i]
+    }
+    abertos = abertos.filter(i => !cabem.includes(i))
+  }
+  return cotas
+}
+
+function trechoReferencia(label: string, conteudo: string | null, cota: number): string {
+  const texto = conteudo ?? ''
+  if (!texto) return `### ${label}\n(sem conteúdo extraído)`
+  if (texto.length <= cota) return `### ${label}\n${texto}`
+  return `### ${label}\n${texto.slice(0, cota)}\n[ATENÇÃO: este material de referência foi cortado aqui — ${cota.toLocaleString('pt-BR')} de ${texto.length.toLocaleString('pt-BR')} caracteres. Não presuma o que havia no restante nem complete com conhecimento próprio.]`
+}
+
+function buildRefContext(referenceDocs: ReferenceDocument[], restrictToContext: boolean | undefined, escopo: string): string {
+  if (referenceDocs.length === 0) {
+    return restrictToContext
+      ? 'NENHUM material de referência foi fornecido. Em MODO RESTRITO não existe base para fundamentar apontamentos — aplique integralmente as regras do modo restrito acima.'
+      : `Nenhum documento de referência cadastrado para ${escopo}.`
+  }
+  const cotas = cotasPorMaterial(referenceDocs.map(d => (d.content ?? '').length))
+  return referenceDocs
+    .map((d, i) => trechoReferencia(d.version ? `${d.name} (${d.version})` : d.name, d.content, cotas[i]))
+    .join('\n\n')
+}
+
+function buildLinksSection(referenceLinks: AnalysisReferenceLink[]): string {
+  if (referenceLinks.length === 0) return ''
+  // Orçamento próprio: os links são poucos e curtos na prática, e separá-los evita
+  // que um link grande consuma a cota dos manuais da base.
+  const cotas = cotasPorMaterial(referenceLinks.map(l => l.content.length))
+  const corpo = referenceLinks.map((l, i) => trechoReferencia(`${l.name} (${l.url})`, l.content, cotas[i])).join('\n\n')
+  return `\n\n## Links de Referência Externos\nConteúdos extraídos de páginas web selecionadas para esta análise:\n\n${corpo}`
+}
+
+/**
+ * Bloco de modo restrito — o colaborador desativou o conhecimento externo.
+ *
+ * A versão anterior era uma frase genérica no meio do prompt, enquanto o resto do
+ * prompt pedia o oposto: a missão dizia "e nas normas aplicáveis" e o schema exigia
+ * um artigo de lei em cada apontamento. Resultado: a IA citava "art. 37 da LGPD" e a
+ * sigla "ROPA" sem que nenhum dos dois constasse na base da LF. As proibições abaixo
+ * são explícitas, e LEMBRETE_MODO_RESTRITO fecha o cerco no fim do prompt.
+ */
+const MODO_RESTRITO = `
+## ⚠️ MODO RESTRITO — FONTE ÚNICA DE CONHECIMENTO
+O colaborador DESATIVOU o conhecimento externo. Esta análise deve se basear EXCLUSIVAMENTE em:
+(a) os materiais de referência reproduzidos na seção "Materiais de Referência Cadastrados";
+(b) os links de referência reproduzidos nesta instrução, se houver;
+(c) as instruções específicas do gestor, se houver;
+(d) o conteúdo do documento do cliente enviado para análise.
+
+É PROIBIDO nesta análise:
+1. Citar lei, artigo, inciso, parágrafo, norma, instrução normativa, portaria, ISO ou qualquer referência normativa que não apareça LITERALMENTE nos materiais acima — nem como fundamento, nem entre parênteses, nem no campo de referência.
+2. Introduzir siglas, jargões ou nomes de frameworks ausentes dos materiais acima (ex.: "ROPA", "DPIA", "DPO", "GDPR", "NIST", "COSO"). Use as palavras dos próprios materiais.
+3. Apresentar como exigência algo que você sabe por treinamento mas que não está escrito nos materiais acima.
+4. Presumir o conteúdo de um material marcado como cortado.
+
+QUANDO FALTAR BASE: não recorra ao seu conhecimento. Escreva literalmente "Informação não disponível na base de conhecimento fornecida." ou simplesmente não registre o apontamento.
+
+Todo apontamento precisa ser rastreável a um trecho dos materiais acima. Se você não consegue indicar onde está escrito, o apontamento não deve existir.
+`
+
+/** Como preencher os campos de fundamentação quando o modo restrito está ativo */
+const CAMPOS_MODO_RESTRITO = `
+## Preenchimento dos Campos em Modo Restrito
+- Campos de referência/fundamentação ("reference", "lgpd_basis"): identifique o material fornecido e a seção — ex.: "Manual - Segurança da Informação – item 4.2" ou "Modelo de Cláusulas – parágrafo sobre registros de tratamento". Só escreva artigo de lei se ele estiver literalmente no material citado.
+- "criteria_used": liste apenas os materiais de referência efetivamente fornecidos nesta análise, pelos nomes que aparecem acima. Não acrescente normas que não foram fornecidas.
+`
+
+/** Reforço no fim do prompt — a última instrução lida é a que mais pesa */
+const LEMBRETE_MODO_RESTRITO = `
+⚠️ LEMBRETE FINAL — MODO RESTRITO: antes de devolver o JSON, releia cada apontamento e remova (ou substitua por "Informação não disponível na base de conhecimento fornecida.") tudo que você não conseguir localizar em um trecho dos materiais de referência reproduzidos acima — inclusive artigos de lei, normas, siglas e jargões vindos do seu conhecimento próprio.
+`
+
 function buildAdequacySystemPrompt(
   referenceDocs: ReferenceDocument[],
   referenceLinks: AnalysisReferenceLink[] = [],
   restrictToContext?: boolean,
 ): string {
-  const refContext = referenceDocs.length > 0
-    ? referenceDocs.map(d => {
-        const label = d.version ? `${d.name} (${d.version})` : d.name
-        return `### ${label}\n${d.content?.substring(0, 4000) ?? '(sem conteúdo extraído)'}`
-      }).join('\n\n')
-    : 'Nenhum documento de referência cadastrado para LGPD.'
+  const refContext = buildRefContext(referenceDocs, restrictToContext, 'LGPD')
 
-  const linksSection = referenceLinks.length > 0
-    ? `\n\n## Links de Referência Externos\nConteúdos extraídos de páginas web selecionadas para esta análise:\n\n${referenceLinks.map(l => `### ${l.name} (${l.url})\n${l.content.substring(0, 4000)}`).join('\n\n')}`
-    : ''
+  const linksSection = buildLinksSection(referenceLinks)
 
-  const restrictionSection = restrictToContext
-    ? `\n## ⚠️ MODO RESTRITO — Apenas Base de Conhecimento Fornecida\nIMPORTANTE: Baseie-se EXCLUSIVAMENTE nos materiais de referência listados acima. Não utilize conhecimento externo de treinamento não fornecido explicitamente.\n`
-    : ''
+  const restrictionSection = restrictToContext ? MODO_RESTRITO : ''
 
   return `Você é um especialista sênior em LGPD (Lei Geral de Proteção de Dados — Lei nº 13.709/2018) da LF Auditoria e Consultoria.
-
-## Sua Missão
-Analisar o documento fornecido e identificar APENAS as cláusulas/seções que necessitam de adequação à LGPD, propondo uma reescrita objetiva para cada uma.
 ${restrictionSection}
+## Sua Missão
+Analisar o documento fornecido e identificar APENAS as cláusulas/seções que necessitam de adequação${restrictToContext ? ' em relação aos materiais de referência fornecidos abaixo' : ' à LGPD'}, propondo uma reescrita objetiva para cada uma.
+
 ## Materiais de Referência Cadastrados
 ${refContext}
 ${linksSection}
@@ -94,9 +197,10 @@ ${linksSection}
 ## Instruções
 1. Leia o documento identificando cláusulas com problemas de conformidade LGPD
 2. Para cada cláusula problemática: registre a referência, um trecho representativo do texto original (máx. 400 caracteres), o texto proposto (completo e adequado) e a justificativa em 1-2 frases
-3. Fundamente cada proposta no artigo/inciso específico da LGPD
+3. ${restrictToContext ? 'Fundamente cada proposta no trecho correspondente dos materiais de referência fornecidos (material e seção). Só cite artigo/inciso da LGPD se o artigo constar literalmente nesses materiais' : 'Fundamente cada proposta no artigo/inciso específico da LGPD'}
 4. CRÍTICO: O JSON deve estar COMPLETO e válido. Se estiver próximo do limite, feche o array e o JSON corretamente antes de parar.
 
+${restrictToContext ? CAMPOS_MODO_RESTRITO : ''}
 ## Formato de Resposta
 Responda SOMENTE com este JSON válido, sem texto adicional:
 {
@@ -106,12 +210,13 @@ Responda SOMENTE com este JSON válido, sem texto adicional:
       "original": "<trecho representativo — máx. 400 caracteres>",
       "proposed": "<texto proposto completo e adequado à LGPD>",
       "justification": "<motivo da alteração em 1-2 frases>",
-      "lgpd_basis": "<art. X, § Y da LGPD>"
+      "lgpd_basis": "${restrictToContext ? '<material de referência e seção que fundamentam a proposta — artigo de lei SOMENTE se constar literalmente no material; caso contrário escreva: Não consta na base de conhecimento fornecida>' : '<art. X, § Y da LGPD>'}"
     }
   ]
 }
 
-Use linguagem formal e profissional em português brasileiro.`
+Use linguagem formal e profissional em português brasileiro.
+${restrictToContext ? LEMBRETE_MODO_RESTRITO : ''}`
 }
 
 function buildSystemPrompt(
@@ -130,16 +235,9 @@ function buildSystemPrompt(
   const themeName = customThemeName || theme.name
   const subtopicName = customSubtopicName || subtopic?.name
 
-  const refContext = referenceDocs.length > 0
-    ? referenceDocs.map(d => {
-        const label = d.version ? `${d.name} (${d.version})` : d.name
-        return `### ${label}\n${d.content?.substring(0, 4000) ?? '(sem conteúdo extraído)'}`
-      }).join('\n\n')
-    : 'Nenhum documento de referência cadastrado para este tema/subtema.'
+  const refContext = buildRefContext(referenceDocs, restrictToContext, 'este tema/subtema')
 
-  const linksSection = referenceLinks.length > 0
-    ? `\n\n## Links de Referência Externos\nConteúdos extraídos de páginas web selecionadas para esta análise:\n\n${referenceLinks.map(l => `### ${l.name} (${l.url})\n${l.content.substring(0, 4000)}`).join('\n\n')}`
-    : ''
+  const linksSection = buildLinksSection(referenceLinks)
 
   const promptsSection = customPrompts.length > 0
     ? `\n## Instruções Específicas do Gestor\nAs instruções abaixo foram definidas pelo gestor para este tipo de análise. Responda a cada uma delas de forma objetiva com base no documento analisado.\n${customPrompts.map((p, i) => `### Instrução ${i + 1}: ${p.title}\n${p.content}`).join('\n\n')}\n`
@@ -157,20 +255,24 @@ function buildSystemPrompt(
   } else if (oeaCriteria) {
     oeaFocusSection = `\n## Foco da Análise: OEA Critério ${oeaCriteria.number} - ${oeaCriteria.name}\n**Descrição do critério:**\n${oeaCriteria.description ?? ''}\n\nAnalise o documento com foco nos requisitos deste critério do OEA (${REF_OEA}).\n`
   }
+  // Em modo restrito a redação do requisito cadastrada no sistema é a medida de
+  // conformidade — o texto da IN/Portaria não é reproduzido no prompt.
+  if (oeaFocusSection && restrictToContext) {
+    oeaFocusSection += 'Em MODO RESTRITO, a redação do requisito reproduzida acima e os materiais de referência fornecidos são a única medida de conformidade. Não recorra ao texto integral da IN/Portaria, que não está reproduzido nesta análise.\n'
+  }
 
-  const restrictionSection = restrictToContext
-    ? `\n## ⚠️ MODO RESTRITO — Apenas Base de Conhecimento Fornecida\nIMPORTANTE: Nesta análise, baseie-se EXCLUSIVAMENTE nos materiais de referência listados acima e no conteúdo do documento do cliente. Não utilize conhecimento externo de treinamento (legislação, normas, regulamentos) que não esteja explicitamente presente nos materiais fornecidos. Quando um item não puder ser avaliado por falta de referência, registre: "Informação não disponível na base de conhecimento fornecida."\n`
-    : ''
+  const restrictionSection = restrictToContext ? MODO_RESTRITO : ''
 
   return `Você é um especialista sênior em compliance e auditoria da LF Auditoria e Consultoria, com profundo conhecimento em ${themeName}${subtopicName ? ` - ${subtopicName}` : ''}.
 
+${restrictionSection}
 ## Sua missão
-Analisar documentos de clientes com rigor técnico, identificando pontos de conformidade e não conformidade com base nos materiais de referência abaixo e nas normas aplicáveis.
+Analisar documentos de clientes com rigor técnico, identificando pontos de conformidade e não conformidade ${restrictToContext ? 'com base EXCLUSIVAMENTE nos materiais de referência reproduzidos abaixo e no conteúdo do documento do cliente' : 'com base nos materiais de referência abaixo e nas normas aplicáveis'}.
 ${oeaFocusSection}
 ## Materiais de Referência Cadastrados
 ${refContext}
 ${linksSection}
-${promptsSection}${restrictionSection}
+${promptsSection}
 ## Instruções de Análise
 1. Leia o documento do cliente atentamente
 2. Responda objetivamente a cada instrução específica do gestor (se houver)
@@ -180,6 +282,7 @@ ${promptsSection}${restrictionSection}
 6. Proponha sugestões de melhoria objetivas e acionáveis
 7. Determine o grau geral de conformidade
 
+${restrictToContext ? CAMPOS_MODO_RESTRITO : ''}
 ## Formato de Resposta
 Responda SEMPRE em JSON válido com a seguinte estrutura exata:
 {
@@ -206,7 +309,8 @@ Responda SEMPRE em JSON válido com a seguinte estrutura exata:
 }
 
 Se não houver instruções específicas do gestor, retorne "prompt_responses" como array vazio [].
-Seja criterioso, técnico e preciso. Use linguagem formal e profissional em português brasileiro.`
+Seja criterioso, técnico e preciso. Use linguagem formal e profissional em português brasileiro.
+${restrictToContext ? LEMBRETE_MODO_RESTRITO : ''}`
 }
 
 export async function analyzeDocument(
