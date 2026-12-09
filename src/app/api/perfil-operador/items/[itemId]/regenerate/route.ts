@@ -2,7 +2,8 @@ import { NextRequest } from 'next/server'
 import Anthropic from '@anthropic-ai/sdk'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { getAuthedAdmin } from '@/lib/perfil-operador/auth'
-import { generateItemAnswer, humanizeApiError } from '@/lib/perfil-operador/generate-item'
+import { generateItemAnswer, humanizeApiError, DocumentoParaIA } from '@/lib/perfil-operador/generate-item'
+import { carregarDocumentosParaIA } from '@/lib/perfil-operador/carregar-documentos'
 
 export const maxDuration = 60
 
@@ -36,20 +37,20 @@ export async function POST(req: NextRequest, { params }: Params) {
     .eq('item_id', itemId)
 
   const docIds = (links ?? []).map(l => l.document_id)
-  let documents: { tipo: string; filename: string; content_text: string | null }[] = []
+  let documents: DocumentoParaIA[] = []
   if (docIds.length) {
     const { data } = await admin
       .from('perfil_operador_documents')
-      .select('tipo, filename, content_text')
+      .select('tipo, filename, file_path, content_text')
       .in('id', docIds)
-    documents = data ?? []
+    // Baixa os que não têm texto (escaneados, prints) para irem como imagem/PDF
+    documents = await carregarDocumentosParaIA(data ?? [])
   }
 
   const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY! })
 
   try {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const result = await generateItemAnswer(client, elaboration.cliente, item, documents as any, instruction)
+    const result = await generateItemAnswer(client, elaboration.cliente, item, documents, instruction)
 
     const { data: updated, error } = await admin
       .from('perfil_operador_items')

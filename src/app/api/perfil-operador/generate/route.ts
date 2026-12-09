@@ -2,7 +2,8 @@ import { NextRequest } from 'next/server'
 import Anthropic from '@anthropic-ai/sdk'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { getAuthedAdmin } from '@/lib/perfil-operador/auth'
-import { generateItemAnswer, humanizeApiError } from '@/lib/perfil-operador/generate-item'
+import { generateItemAnswer, humanizeApiError, DocumentoParaIA } from '@/lib/perfil-operador/generate-item'
+import { carregarDocumentosParaIA } from '@/lib/perfil-operador/carregar-documentos'
 import { PerfilOperadorDocument, PerfilOperadorItem } from '@/types/perfil-operador'
 
 export const maxDuration = 300
@@ -86,15 +87,18 @@ export async function POST(req: NextRequest) {
         .in('item_id', itemIds)
 
       const docIds = Array.from(new Set((links ?? []).map(l => l.document_id)))
-      let documents: PerfilOperadorDocument[] = []
+      // Carrega uma vez só para toda a geração: os que têm texto seguem como texto,
+      // os escaneados/prints são baixados para irem à IA como imagem/PDF.
+      const docsById = new Map<string, DocumentoParaIA>()
       if (docIds.length) {
         const { data } = await admin
           .from('perfil_operador_documents')
-          .select('*')
+          .select('id, tipo, filename, file_path, content_text')
           .in('id', docIds)
-        documents = data ?? []
+        const linhas = data ?? []
+        const preparados = await carregarDocumentosParaIA(linhas)
+        linhas.forEach((l, i) => docsById.set(l.id, preparados[i]))
       }
-      const docsById = new Map(documents.map(d => [d.id, d]))
 
       send({ type: 'progress', message: 'Analisando documentos e elaborando respostas com IA...' })
 
@@ -106,7 +110,7 @@ export async function POST(req: NextRequest) {
 
       await mapWithConcurrency(items, CONCURRENCY, async (item) => {
         const linkedDocIds = (links ?? []).filter(l => l.item_id === item.id).map(l => l.document_id)
-        const linkedDocs   = linkedDocIds.map(id => docsById.get(id)).filter((d): d is PerfilOperadorDocument => !!d)
+        const linkedDocs   = linkedDocIds.map(id => docsById.get(id)).filter((d): d is DocumentoParaIA => !!d)
 
         try {
           const result = await generateItemAnswer(client, elaboration.cliente, item, linkedDocs)

@@ -3,7 +3,7 @@ import * as path from 'path'
 import Anthropic from '@anthropic-ai/sdk'
 import { zodOutputFormat } from '@anthropic-ai/sdk/helpers/zod'
 import { z } from 'zod'
-import { PerfilOperadorDocument, PerfilOperadorItem } from '@/types/perfil-operador'
+import { PerfilOperadorDocTipo, PerfilOperadorItem } from '@/types/perfil-operador'
 
 /* ── Configuração do modelo ──────────────────────────────────────────────────
  * Mesmo modelo do gerador de checklist. Raciocínio adaptativo ligado: redigir a
@@ -51,6 +51,29 @@ const VL_CARGO_POR_ITEM: Record<string, string> =
 export interface GenerateItemResult {
   resposta:   string
   pendencias: string[]
+}
+
+/**
+ * Documento como a IA o recebe. Quando não há texto extraível (PDF escaneado,
+ * print, foto), `binario` traz o arquivo para ser enviado à API e lido
+ * visualmente — é o que permite usar evidências digitalizadas.
+ */
+export interface DocumentoParaIA {
+  tipo:          PerfilOperadorDocTipo
+  filename:      string
+  content_text:  string | null
+  binario?:      { base64: string; mediaType: MediaTypeVisual } | null
+}
+
+export type MediaTypeVisual = 'application/pdf' | 'image/png' | 'image/jpeg'
+
+/** Formatos que a IA consegue ler visualmente quando não há texto extraível */
+export function mediaTypeVisual(filename: string): MediaTypeVisual | null {
+  const ext = filename.split('.').pop()?.toLowerCase() ?? ''
+  if (ext === 'pdf')                   return 'application/pdf'
+  if (ext === 'png')                   return 'image/png'
+  if (ext === 'jpg' || ext === 'jpeg') return 'image/jpeg'
+  return null
 }
 
 /**
@@ -117,21 +140,39 @@ export async function generateItemAnswer(
   client:     Anthropic,
   cliente:    string,
   item:       Pick<PerfilOperadorItem, 'criteria_name' | 'item_number' | 'item_description'>,
-  documents:  Pick<PerfilOperadorDocument, 'tipo' | 'filename' | 'content_text'>[],
+  documents:  DocumentoParaIA[],
   instruction?: string,
 ): Promise<GenerateItemResult> {
-  const politicas  = documents.filter(d => d.tipo === 'politica'  && d.content_text)
-  const evidencias = documents.filter(d => d.tipo === 'evidencia' && d.content_text)
+  const comTexto = documents.filter(d => d.content_text)
+  // Documentos sem texto extraível (PDF escaneado, print, foto) vão para a IA como
+  // arquivo, para serem lidos visualmente — antes eram simplesmente ignorados.
+  const visuais  = documents.filter(d => !d.content_text && d.binario)
+
+  const listarComTexto = (tipo: PerfilOperadorDocTipo) =>
+    comTexto.filter(d => d.tipo === tipo)
+      .map(d => `=== Documento: ${d.filename} ===\n${d.content_text}`).join('\n\n')
+
+  const nomesVisuais = (tipo: PerfilOperadorDocTipo) =>
+    visuais.filter(d => d.tipo === tipo).map(d => d.filename)
+
+  function secao(tipo: PerfilOperadorDocTipo, titulo: string): string {
+    const texto   = listarComTexto(tipo)
+    const anexos  = nomesVisuais(tipo)
+    if (!texto && !anexos.length) return `━━━ ${titulo} ━━━\n\n(nenhum documento deste tipo foi vinculado a este item)`
+    const partes = [`━━━ ${titulo} ━━━`]
+    if (texto) partes.push(texto)
+    if (anexos.length) {
+      partes.push(
+        `Os arquivos a seguir foram anexados a esta mensagem como imagem/PDF e devem ser ` +
+        `lidos visualmente: ${anexos.join(', ')}.`
+      )
+    }
+    return partes.join('\n\n')
+  }
 
   const docsBlock = [
-    politicas.length
-      ? `━━━ POLÍTICAS, PROCEDIMENTOS E INSTRUÇÕES DE TRABALHO VINCULADAS A ESTE ITEM ━━━\n\n` +
-        politicas.map(d => `=== Documento: ${d.filename} ===\n${d.content_text}`).join('\n\n')
-      : '━━━ POLÍTICAS, PROCEDIMENTOS E INSTRUÇÕES DE TRABALHO VINCULADAS A ESTE ITEM ━━━\n\n(nenhum documento deste tipo foi vinculado a este item)',
-    evidencias.length
-      ? `━━━ EVIDÊNCIAS VINCULADAS A ESTE ITEM ━━━\n\n` +
-        evidencias.map(d => `=== Documento: ${d.filename} ===\n${d.content_text}`).join('\n\n')
-      : '━━━ EVIDÊNCIAS VINCULADAS A ESTE ITEM ━━━\n\n(nenhum documento deste tipo foi vinculado a este item)',
+    secao('politica',  'POLÍTICAS, PROCEDIMENTOS E INSTRUÇÕES DE TRABALHO VINCULADAS A ESTE ITEM'),
+    secao('evidencia', 'EVIDÊNCIAS VINCULADAS A ESTE ITEM'),
   ].join('\n\n')
 
   // Fica no system prompt (cacheado) só o que é 100% igual em toda chamada — o exemplo
@@ -161,6 +202,18 @@ ${docsBlock}${referenceBlock ? `\n\n${referenceBlock}` : ''}${instruction?.trim(
 Redija a resposta institucional para este item, seguindo todas as regras do prompt mestre.
 ${itemReference ? 'Antes de finalizar, compare o escopo e o tamanho da sua resposta com a referência deste mesmo item acima — não a ultrapasse em detalhamento sem necessidade real.' : ''}`
 
+  // Os anexos visuais vêm ANTES do texto na mensagem: a API recomenda essa ordem
+  // para que o modelo já tenha o documento em mãos ao ler as instruções.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const conteudo: any[] = [
+    ...visuais.map(d => d.binario!.mediaType === 'application/pdf'
+      ? { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: d.binario!.base64 },
+          title: d.filename, citations: { enabled: false } }
+      : { type: 'image',    source: { type: 'base64', media_type: d.binario!.mediaType, data: d.binario!.base64 } }
+    ),
+    { type: 'text', text: userMessage },
+  ]
+
   const msg = await callWithRetry(
     () => client.messages.parse({
       model:      PERFIL_MODEL,
@@ -174,7 +227,7 @@ ${itemReference ? 'Antes de finalizar, compare o escopo e o tamanho da sua respo
       },
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       system: [{ type: 'text', text: systemPrompt, cache_control: { type: 'ephemeral' } }] as any,
-      messages: [{ role: 'user', content: userMessage }],
+      messages: [{ role: 'user', content: conteudo }],
     }),
     `item ${item.item_number}`,
   )

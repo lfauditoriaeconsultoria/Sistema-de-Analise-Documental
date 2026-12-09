@@ -5,12 +5,15 @@ const mammoth = require('mammoth') as typeof import('mammoth')
 
 /**
  * Extrai texto de um documento (PDF/DOCX/DOC/TXT/MD/CSV) a partir do buffer baixado
- * do storage. Mesmo conjunto de formatos aceitos em /api/checklist/generate.
- * Limite de 40k chars por documento — generoso o suficiente para políticas e
- * procedimentos completos, sem arriscar estourar o contexto quando vários
- * documentos forem vinculados ao mesmo item.
+ * do storage.
+ *
+ * O limite era de 40k caracteres, herdado de quando o módulo usava um modelo de
+ * contexto menor. Na prática cortava documentos reais pela metade: uma política de
+ * 46 páginas (99k caracteres) chegava à IA com 40% do conteúdo. Com 1 milhão de
+ * tokens de contexto, 400k caracteres (~100k tokens, cerca de 180 páginas) cabem
+ * com folga mesmo havendo vários documentos no mesmo item.
  */
-export async function extractDocumentText(buffer: Buffer, filename: string, maxChars = 40_000): Promise<string | null> {
+export async function extractDocumentText(buffer: Buffer, filename: string, maxChars = 400_000): Promise<string | null> {
   const ext = filename.split('.').pop()?.toLowerCase() ?? ''
 
   try {
