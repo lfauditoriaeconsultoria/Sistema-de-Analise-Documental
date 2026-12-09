@@ -1,7 +1,32 @@
 import * as fs from 'fs'
 import * as path from 'path'
 import Anthropic from '@anthropic-ai/sdk'
+import { zodOutputFormat } from '@anthropic-ai/sdk/helpers/zod'
+import { z } from 'zod'
 import { PerfilOperadorDocument, PerfilOperadorItem } from '@/types/perfil-operador'
+
+/* ── Configuração do modelo ──────────────────────────────────────────────────
+ * Mesmo modelo do gerador de checklist. Raciocínio adaptativo ligado: redigir a
+ * resposta exige decidir o que é pertinente ao item e separar o que o
+ * procedimento prevê do que a evidência comprova.
+ * ─────────────────────────────────────────────────────────────────────────── */
+const PERFIL_MODEL  = 'claude-sonnet-5-5'
+const PERFIL_EFFORT = 'medium' as const
+
+/**
+ * Formato de saída garantido pela API (structured outputs).
+ *
+ * Antes o formato era apenas pedido no prompt e o texto devolvido era
+ * interpretado aqui. Isso falhava de forma intermitente: bastava a resposta
+ * conter uma aspa ou uma quebra de linha escrita de um jeito ligeiramente
+ * diferente para o JSON não ser lido, e o item inteiro terminava em erro
+ * ("A IA não retornou uma resposta em formato válido"). Com o schema declarado,
+ * a própria API garante a estrutura.
+ */
+const RespostaSchema = z.object({
+  resposta:   z.string(),
+  pendencias: z.array(z.string()),
+})
 
 function loadDataFile(...segments: string[]): string {
   const p = path.join(process.cwd(), 'data', 'perfil_operador', ...segments)
@@ -134,27 +159,41 @@ Item ${item.item_number}: ${item.item_description}
 ${docsBlock}${referenceBlock ? `\n\n${referenceBlock}` : ''}${instruction?.trim() ? `\n\n━━━ INSTRUÇÃO ADICIONAL DO COLABORADOR PARA ESTA REGERAÇÃO ━━━\n\n${instruction.trim()}` : ''}
 
 Redija a resposta institucional para este item, seguindo todas as regras do prompt mestre.
-${itemReference ? 'Antes de finalizar, compare o escopo e o tamanho da sua resposta com a referência deste mesmo item acima — não a ultrapasse em detalhamento sem necessidade real.' : ''}
-Retorne SOMENTE o objeto JSON no formato especificado.`
+${itemReference ? 'Antes de finalizar, compare o escopo e o tamanho da sua resposta com a referência deste mesmo item acima — não a ultrapasse em detalhamento sem necessidade real.' : ''}`
 
   const msg = await callWithRetry(
-    () => client.messages.stream({
-      model:      'claude-sonnet-4-6',
-      max_tokens: 4_000,
+    () => client.messages.parse({
+      model:      PERFIL_MODEL,
+      // 8k dá folga para a resposta (tipicamente 1,5–2k tokens) somada aos
+      // tokens de raciocínio, sem risco de a saída ser cortada no meio.
+      max_tokens: 8_000,
+      thinking:   { type: 'adaptive' },
+      output_config: {
+        effort: PERFIL_EFFORT,
+        format: zodOutputFormat(RespostaSchema),   // a API garante o formato
+      },
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       system: [{ type: 'text', text: systemPrompt, cache_control: { type: 'ephemeral' } }] as any,
       messages: [{ role: 'user', content: userMessage }],
-    }).finalMessage(),
+    }),
     `item ${item.item_number}`,
   )
 
+  if (msg.parsed_output) return msg.parsed_output
+
+  // Caminho raro: resposta interrompida (max_tokens) ou recusada. Mantemos a
+  // leitura manual do texto como última tentativa antes de dar erro ao usuário.
   const raw = msg.content.filter(b => b.type === 'text').map(b => (b as { type: 'text'; text: string }).text).join('')
   const parsed = parseResult(raw)
+  if (parsed) return parsed
 
-  if (!parsed) {
-    console.error(`[perfil-operador] parse falhou para item ${item.item_number} — raw(300):`, raw.slice(0, 300))
-    throw new Error('A IA não retornou uma resposta em formato válido.')
-  }
-
-  return parsed
+  console.error(
+    `[perfil-operador] item ${item.item_number} sem saída utilizável —`,
+    `stop:${msg.stop_reason} out:${msg.usage?.output_tokens} raw(300):`, raw.slice(0, 300),
+  )
+  throw new Error(
+    msg.stop_reason === 'max_tokens'
+      ? 'A resposta ficou longa demais e foi interrompida. Tente regenerar este item.'
+      : 'A IA não retornou uma resposta utilizável. Tente regenerar este item.'
+  )
 }
